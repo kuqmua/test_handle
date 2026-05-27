@@ -51,7 +51,7 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
-      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8
+      - uses: dtolnay/rust-toolchain@5b842231ba77f5c045dba54ac5560fed2db780e2
         with:
           toolchain: nightly
           components: clippy
@@ -121,7 +121,7 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
-      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8
+      - uses: dtolnay/rust-toolchain@5b842231ba77f5c045dba54ac5560fed2db780e2
       - name: Install cargo-deny
         uses: taiki-e/install-action@43d63066c313f326186510e6e5feab4dd2391cfd
       - name: cargo deny check advisories bans licenses sources
@@ -155,7 +155,7 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
-      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8
+      - uses: dtolnay/rust-toolchain@5b842231ba77f5c045dba54ac5560fed2db780e2
       - name: Install cargo-hack
         uses: taiki-e/install-action@a8bfb6e9b2cf3cefc208e6a18507d78669d398ab
       - name: cargo hack check --workspace --feature-powerset --no-dev-deps
@@ -179,7 +179,7 @@ jobs:
   #   timeout-minutes: 20
   #   steps:
   #     - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
-  #     - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8
+  #     - uses: dtolnay/rust-toolchain@5b842231ba77f5c045dba54ac5560fed2db780e2
   #       with:
   #         toolchain: nightly
   #         components: miri
@@ -196,7 +196,7 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
-      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8
+      - uses: dtolnay/rust-toolchain@5b842231ba77f5c045dba54ac5560fed2db780e2
         with:
           components: llvm-tools-preview
       - name: Install cargo-llvm-cov
