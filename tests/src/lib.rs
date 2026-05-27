@@ -1,0 +1,1735 @@
+#[cfg(test)]
+use optml as _;
+
+#[cfg(test)]
+mod tests {
+    use core::str::Split;
+    use std::{
+        collections::HashSet,
+        ffi::OsStr,
+        fs::{self, read_to_string},
+        path::{Path, PathBuf},
+        process::{Command, Stdio},
+    };
+
+    use regex::Regex;
+    use syn::{
+        __private::ToTokens as _,
+        ExprMethodCall, parse_file,
+        visit::{Visit, visit_expr_method_call},
+    };
+    use toml::{Table as TomlTable, Value, value::Table};
+    use uuid::Uuid;
+    use walkdir::WalkDir;
+
+    const ROOT_CARGO_TOML_EXCEPTIONS: [&str; 1] = ["../Cargo.toml"];
+    const CLIPPY_LINT_EXCEPTIONS: [&str; 23] = [
+        "disallowed_fields",
+        "unnecessary_trailing_comma",
+        "manual_pop_if",
+        "assign_ops",
+        "extend_from_slice",
+        "match_on_vec_items",
+        "misaligned_transmute",
+        "option_map_or_err_ok",
+        "pub_enum_variant_names",
+        "range_step_by_zero",
+        "regex_macro",
+        "replace_consts",
+        "should_assert_eq",
+        "string_to_string",
+        "unsafe_vector_initialization",
+        "unstable_as_mut_slice",
+        "unstable_as_slice",
+        "unused_collect",
+        "wrong_pub_self_convention",
+        "manual_noop_waker",
+        "manual_option_zip",
+        "useless_borrows_in_formatting",
+        "inline_modules",
+    ];
+
+    #[derive(Debug, Clone, Copy)]
+    enum ExpectOrPanic {
+        Expect,
+        Panic,
+    }
+    impl ExpectOrPanic {
+        const fn method_name(self) -> &'static str {
+            match self {
+                Self::Expect => "expect",
+                Self::Panic => "panic",
+            }
+        }
+    }
+    #[derive(Debug, Clone, Copy)]
+    enum RustOrClippy {
+        Clippy,
+        Rust,
+    }
+    impl RustOrClippy {
+        fn name(&self) -> &str {
+            match *self {
+                Self::Rust => "rust",
+                Self::Clippy => "clippy",
+            }
+        }
+    }
+
+    fn collect_files_recursively(directory_path: &Path, files: &mut Vec<PathBuf>) {
+        let Ok(directory_entries) = fs::read_dir(directory_path) else {
+            return;
+        };
+
+        for directory_entry_result in directory_entries {
+            let Ok(directory_entry) = directory_entry_result else {
+                continue;
+            };
+            let Ok(file_type) = directory_entry.file_type() else {
+                continue;
+            };
+            let path = directory_entry.path();
+
+            if file_type.is_dir() {
+                if path.ends_with(".git") || path.ends_with("target") {
+                    continue;
+                }
+                collect_files_recursively(&path, files);
+                continue;
+            }
+
+            files.push(path);
+        }
+    }
+
+    fn collect_workspace_files(workspace_root: &Path) -> Vec<PathBuf> {
+        let mut files = Vec::new();
+        collect_files_recursively(workspace_root, &mut files);
+        files
+    }
+
+    fn workspace_root_path() -> PathBuf {
+        let crate_manifest_directory = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let parent_directory = crate_manifest_directory.parent().map(Path::to_path_buf);
+        parent_directory.unwrap_or(crate_manifest_directory)
+    }
+
+    fn non_test_source_segment(file_content: &str) -> &str {
+        if let Some((before_test_segment, _after_test_segment)) =
+            file_content.split_once("#[cfg(test)]")
+        {
+            return before_test_segment;
+        }
+
+        file_content
+    }
+
+    fn read_file(path: &Path) -> String {
+        read_to_string(path).unwrap_or_default()
+    }
+
+    fn workflow_file_paths(workspace_root: &Path) -> Vec<PathBuf> {
+        let workflows_directory_path = workspace_root.join(".github").join("workflows");
+        if !workflows_directory_path.exists() {
+            return Vec::new();
+        }
+        let Ok(directory_entries) = fs::read_dir(&workflows_directory_path) else {
+            return Vec::new();
+        };
+        directory_entries
+            .into_iter()
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| path.extension().is_some_and(|extension| extension == "yml"))
+            .collect()
+    }
+
+    fn rust_source_files(workspace_files: &[PathBuf]) -> Vec<&PathBuf> {
+        workspace_files
+            .iter()
+            .filter(|path| path.extension().and_then(|extension| extension.to_str()) == Some("rs"))
+            .collect()
+    }
+
+    fn forbids_pattern_usage_in_rust_sources(
+        forbidden_pattern: &str,
+        forbidden_name: &str,
+    ) -> Result<(), String> {
+        let workspace_root = workspace_root_path();
+        let workspace_files = collect_workspace_files(&workspace_root);
+        let rust_files = rust_source_files(&workspace_files);
+
+        for rust_file in rust_files {
+            if rust_file.ends_with("tests/src/lib.rs") {
+                continue;
+            }
+            let file_content = read_file(rust_file);
+            if file_content.contains(forbidden_pattern) {
+                return Err(format!(
+                    "found {} in Rust source: {}. preferred alternative: Result",
+                    forbidden_name,
+                    rust_file.display()
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn assert_forbidden_pattern_not_in_non_test_code(
+        forbidden_pattern: &str,
+        violation_message_prefix: &str,
+    ) {
+        let workspace_root = workspace_root_path();
+        let workspace_files = collect_workspace_files(&workspace_root);
+        let rust_files = rust_source_files(&workspace_files);
+
+        for rust_file in rust_files {
+            let file_content = read_file(rust_file);
+            let source_segment = non_test_source_segment(&file_content);
+            assert!(
+                !source_segment.contains(forbidden_pattern),
+                "{violation_message_prefix}: {}",
+                rust_file.display()
+            );
+        }
+    }
+
+    fn assert_forbidden_pattern_not_in_rust_sources_except_test_lib(
+        forbidden_pattern: &str,
+        violation_message_prefix: &str,
+    ) {
+        let workspace_root = workspace_root_path();
+        let workspace_files = collect_workspace_files(&workspace_root);
+        let rust_files = rust_source_files(&workspace_files);
+
+        for rust_file in rust_files {
+            if rust_file.ends_with("tests/src/lib.rs") {
+                continue;
+            }
+            let file_content = read_file(rust_file);
+            assert!(
+                !file_content.contains(forbidden_pattern),
+                "{violation_message_prefix}: {}",
+                rust_file.display()
+            );
+        }
+    }
+
+    fn project_dir() -> WalkDir {
+        WalkDir::new("../")
+    }
+
+    fn is_ignored_dir_entry_name(name: &OsStr) -> bool {
+        name == "target" || name == ".git"
+    }
+
+    fn for_each_rs_file_content(mut on_file: impl FnMut(&Path, &str)) {
+        for entry in project_dir()
+            .into_iter()
+            .filter_entry(|el| {
+                !is_ignored_dir_entry_name(el.file_name())
+                    && (el.file_type().is_dir()
+                        || el.path().extension().and_then(OsStr::to_str) == Some("rs"))
+            })
+            .filter_map(Result::ok)
+            .filter(|el| el.path().extension().and_then(OsStr::to_str) == Some("rs"))
+        {
+            let path = entry.path();
+            let Ok(content) = read_to_string(path) else {
+                continue;
+            };
+            on_file(path, &content);
+        }
+    }
+
+    fn workspace_tbl_from_cargo_toml() -> Result<Table, String> {
+        let mut tbl = read_to_string("../Cargo.toml")
+            .map_err(|error| format!("39a0d238 {error}"))?
+            .parse::<TomlTable>()
+            .map_err(|error| format!("beb11586 {error}"))?;
+        match tbl
+            .remove("workspace")
+            .ok_or_else(|| "f728192d".to_owned())?
+        {
+            Value::Table(table) => Ok(table),
+            Value::String(_)
+            | Value::Integer(_)
+            | Value::Float(_)
+            | Value::Boolean(_)
+            | Value::Datetime(_)
+            | Value::Array(_) => Err("2bfb0b62".to_owned()),
+        }
+    }
+
+    fn toml_val_as_tbl_ref<'value_lt>(
+        value: &'value_lt Value,
+        uuid: &str,
+    ) -> Result<&'value_lt Table, String> {
+        value.as_table().ok_or_else(|| uuid.to_owned())
+    }
+
+    fn collect_missing_items<'items>(
+        items: &'items [String],
+        present_set: &HashSet<&str>,
+    ) -> Vec<&'items str> {
+        items
+            .iter()
+            .map(String::as_str)
+            .filter(|item| !present_set.contains(item))
+            .collect::<Vec<&str>>()
+    }
+
+    fn is_exception(path: &Path, exceptions: &[&str]) -> bool {
+        exceptions.iter().any(|exception| path.ends_with(exception))
+    }
+
+    fn assert_root_workspace_cargo_policy(
+        exp_id: &'static str,
+        mut mk_ers: impl FnMut(&Path, &TomlTable, &mut Vec<String>),
+    ) {
+        let ers = {
+            let mut collected_ers = Vec::new();
+            for entry in project_dir()
+                .into_iter()
+                .filter_entry(|el| !is_ignored_dir_entry_name(el.file_name()))
+                .filter_map(Result::ok)
+                .filter(|el| el.file_name() == "Cargo.toml")
+                .filter(|el| !is_exception(el.path(), &ROOT_CARGO_TOML_EXCEPTIONS))
+            {
+                let path = entry.path();
+                let parsed = match read_to_string(path) {
+                    Ok(content) => match content.parse::<TomlTable>() {
+                        Ok(table) => table,
+                        Err(_) => continue,
+                    },
+                    Err(_) => continue,
+                };
+                mk_ers(path, &parsed, &mut collected_ers);
+            }
+            collected_ers
+        };
+        assert_joined_ers_empty(&ers, exp_id);
+    }
+
+    fn assert_joined_ers_empty(ers: &[String], exp_id: &'static str) {
+        assert_joined_ers_empty_with_ctx(ers, exp_id, "");
+    }
+
+    fn assert_joined_ers_empty_with_ctx(ers: &[String], exp_id: &'static str, ctx: &str) {
+        if ctx.is_empty() {
+            assert!(ers.is_empty(), "{exp_id}\n{}", ers.join("\n"));
+        } else {
+            assert!(ers.is_empty(), "{exp_id} {ctx}\n{}", ers.join("\n"));
+        }
+    }
+
+    fn str_set(items: &[String]) -> HashSet<&str> {
+        items.iter().map(String::as_str).collect::<HashSet<&str>>()
+    }
+
+    fn assert_workspace_lints_match(
+        rust_or_clippy: RustOrClippy,
+        tool: &str,
+        parse_only_clippy: bool,
+        exp_id: &'static str,
+        exceptions: &[&str],
+    ) -> Result<(), String> {
+        let lints_vec_from_cargo_toml = {
+            let workspace = workspace_tbl_from_cargo_toml()?;
+            let lints = toml_val_as_tbl_ref(
+                workspace
+                    .get("lints")
+                    .ok_or_else(|| "82eaea37".to_owned())?,
+                "cae226cd",
+            )?;
+            let toml_v_tbl = toml_val_as_tbl_ref(
+                lints
+                    .get(rust_or_clippy.name())
+                    .ok_or_else(|| "dbd02f72".to_owned())?,
+                "6f4580ce",
+            )?;
+            toml_v_tbl.keys().cloned().collect::<Vec<String>>()
+        };
+        let lints_from_cmd = {
+            let output = Command::new(tool)
+                .args(["-W", "help"])
+                .stdout(Stdio::piped())
+                .output()
+                .map_err(|error| format!("{exp_id} {error}"))?;
+            if !output.status.success() {
+                return Err("95d4595a".to_owned());
+            }
+            let stderr = String::from_utf8(output.stderr.clone())
+                .map_err(|error| format!("3c1d9f87 {error}"))?;
+            if !stderr.trim().is_empty() {
+                return Err("cc4670a2".to_owned());
+            }
+            let stdout =
+                String::from_utf8(output.stdout).map_err(|error| format!("5ef7b23a {error}"))?;
+            let regex = if parse_only_clippy {
+                Regex::new(r"(?m)^\s*clippy::([a-z0-9][a-z0-9_-]+)\s+(allow|warn|deny|forbid)\b")
+                    .map_err(|error| format!("fbf14346 {error}"))?
+            } else {
+                Regex::new(r"(?m)^\s*([a-z0-9][a-z0-9_-]+)\s+(allow|warn|deny|forbid)\b")
+                    .map_err(|error| format!("60d99c87 {error}"))?
+            };
+            regex
+                .captures_iter(&stdout)
+                .map(|el_70833f93| {
+                    el_70833f93
+                        .get(1)
+                        .ok_or_else(|| "4f9c2e87".to_owned())
+                        .map(|match_capture| match_capture.as_str().replace('-', "_"))
+                })
+                .collect::<Result<Vec<String>, String>>()?
+        };
+        {
+            let lints_from_cargo_set = str_set(&lints_vec_from_cargo_toml);
+            let lints_to_check_set = str_set(&lints_from_cmd);
+            let lints_exceptions_set = exceptions.iter().copied().collect::<HashSet<&str>>();
+            let lints_not_in_cargo_toml = {
+                let mut lints_not_in_cargo_toml = Vec::new();
+                for lint in collect_missing_items(&lints_from_cmd, &lints_from_cargo_set) {
+                    if !lints_exceptions_set.contains(lint) {
+                        lints_not_in_cargo_toml.push(lint);
+                    }
+                }
+                lints_not_in_cargo_toml
+            };
+            if !lints_not_in_cargo_toml.is_empty() {
+                return Err(format!("1c5a9308 {lints_not_in_cargo_toml:?}"));
+            }
+            let outdated_lints_in_file =
+                collect_missing_items(&lints_vec_from_cargo_toml, &lints_to_check_set);
+            if !outdated_lints_in_file.is_empty() {
+                return Err("93787d2d".to_owned());
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_workspace_dep_features(v_tbl: &Table) -> Result<(), String> {
+        if v_tbl
+            .get("features")
+            .ok_or_else(|| "473577d5".to_owned())?
+            .as_array()
+            .is_some()
+        {
+            return Ok(());
+        }
+        Err("27bcfb1c".to_owned())
+    }
+
+    fn take_next_u64_part(iter: &mut Split<'_, char>) -> bool {
+        iter.next()
+            .and_then(|part| part.parse::<u64>().ok())
+            .is_some()
+    }
+
+    fn workspace_members_as_strs<'members_lt>(
+        workspace: &'members_lt Table,
+        exp_id: &'static str,
+    ) -> Result<Vec<&'members_lt str>, String> {
+        let members = workspace
+            .get("members")
+            .and_then(Value::as_array)
+            .ok_or_else(|| exp_id.to_owned())?;
+        let mut output = Vec::with_capacity(members.len());
+        for member in members {
+            match member.as_str() {
+                Some(member_str) => output.push(member_str),
+                None => return Err(exp_id.to_owned()),
+            }
+        }
+        Ok(output)
+    }
+
+    fn check_expect_or_panic_contains_only_unq_uuid_v4(expect_or_panic: ExpectOrPanic) {
+        struct ExpectVisitor {
+            ers: Vec<String>,
+            method_name: &'static str,
+            uuids: Vec<String>,
+        }
+        impl<'ast> Visit<'ast> for ExpectVisitor {
+            fn visit_expr_method_call(&mut self, i: &'ast ExprMethodCall) {
+                if i.method == self.method_name {
+                    if i.args.len() == 1 {
+                        if let Some(argument_expression) = i.args.first() {
+                            let argument_token_stream =
+                                argument_expression.to_token_stream().to_string();
+                            if argument_token_stream.starts_with('\"')
+                                && argument_token_stream.ends_with('\"')
+                            {
+                                let value = argument_token_stream.trim_matches('\"').to_owned();
+                                if value.len() == 8 {
+                                    self.uuids.push(value);
+                                } else {
+                                    self.ers.push(format!("arg len is not 8: {value}"));
+                                }
+                            } else {
+                                self.ers.push("arg is not string literal".to_owned());
+                            }
+                        } else {
+                            self.ers.push("arg is not string literal".to_owned());
+                        }
+                    } else {
+                        self.ers.push("with != 1 arg".to_owned());
+                    }
+                }
+                visit_expr_method_call(self, i);
+            }
+        }
+        let mut all_uuids = Vec::new();
+        let mut all_ers = Vec::new();
+        for_each_rs_file_content(|path, content| {
+            let Ok(ast) = parse_file(content) else {
+                all_ers.push(format!("{path:?}: 5e7a83eb"));
+                return;
+            };
+            let mut visitor = ExpectVisitor {
+                method_name: expect_or_panic.method_name(),
+                uuids: Vec::new(),
+                ers: Vec::new(),
+            };
+            Visit::visit_file(&mut visitor, &ast);
+            all_uuids.extend(visitor.uuids);
+            all_ers.extend(
+                visitor
+                    .ers
+                    .into_iter()
+                    .map(|el_2b9891bd| format!("{path:?}: {el_2b9891bd}")),
+            );
+        });
+        let duplicates = {
+            let mut seen = HashSet::new();
+            let mut duplicates = Vec::new();
+            for el_45f4b8bc in &all_uuids {
+                if !seen.insert(el_45f4b8bc.as_str()) {
+                    duplicates.push(el_45f4b8bc.to_owned());
+                }
+            }
+            duplicates
+        };
+        if !duplicates.is_empty() {
+            all_ers.push(format!("duplicate UUIDs found: {duplicates:?}"));
+        }
+        assert!(all_ers.is_empty(), "6062a9e9 {all_ers:#?}");
+    }
+
+    // --- Meta tests ---
+
+    #[test]
+    fn enforces_publish_false_in_all_crates() {
+        assert_root_workspace_cargo_policy("f2a8c5d3", |path, parsed, ers| {
+            let publish = parsed
+                .get("package")
+                .and_then(|v_1c7b4e9d| v_1c7b4e9d.get("publish"));
+            if publish != Some(&Value::Boolean(false)) {
+                ers.push(format!("{}: missing `publish = false`", path.display()));
+            }
+        });
+    }
+
+    #[test]
+    fn enforces_workspace_lints_in_all_crates() {
+        assert_root_workspace_cargo_policy("d5f1a4e7", |path, parsed, ers| {
+            match parsed
+                .get("lints")
+                .and_then(|v_8f2a3d6b| v_8f2a3d6b.as_table())
+            {
+                Some(lints_tbl) => {
+                    if lints_tbl.get("workspace") != Some(&Value::Boolean(true)) {
+                        ers.push(format!("{}: [lints] missing `workspace = true`", path.display()));
+                    }
+                }
+                None => {
+                    ers.push(format!("{}: missing [lints] section", path.display()));
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn enforces_english_only_in_source_files() {
+        let mut ers = Vec::new();
+        let exceptions: [&str; 0] = [];
+        for el_d87f0495 in project_dir()
+            .into_iter()
+            .filter_entry(|el_6870bc3d| !is_ignored_dir_entry_name(el_6870bc3d.file_name()))
+            .filter_map(Result::ok)
+        {
+            let path = el_d87f0495.path();
+            if !(path.is_file()
+                && matches!(
+                    path.extension().and_then(OsStr::to_str),
+                    Some("rs" | "toml" | "md" | "txt" | "yml" | "yaml" | "json")
+                ))
+            {
+                continue;
+            }
+            if is_exception(path, &exceptions) {
+                continue;
+            }
+            let Ok(content) = read_to_string(path) else {
+                continue;
+            };
+            ers.extend({
+                let mut collected = Vec::new();
+                for (line_idx, line) in content.lines().enumerate() {
+                    let line_number = line_idx.saturating_add(1);
+                    for ch in line.chars() {
+                        if !(matches!(ch, '\n' | '\r' | '\t' | '\u{2014}' | '\u{2194}')
+                            || ch.is_ascii())
+                        {
+                            collected.push(format!(
+                                "{}:{} non-english symbol `{}` (U+{:04X})",
+                                path.display(),
+                                line_number,
+                                ch,
+                                u32::from(ch)
+                            ));
+                        }
+                    }
+                }
+                collected
+            });
+        }
+        assert_joined_ers_empty_with_ctx(&ers, "8db37a2f", "non-english symbols:");
+    }
+
+    #[test]
+    fn enforces_unique_uuid_in_expect_messages() {
+        check_expect_or_panic_contains_only_unq_uuid_v4(ExpectOrPanic::Expect);
+    }
+
+    #[test]
+    fn enforces_unique_uuid_in_panic_messages() {
+        check_expect_or_panic_contains_only_unq_uuid_v4(ExpectOrPanic::Panic);
+    }
+
+    #[test]
+    fn enforces_all_clippy_lints_in_workspace() -> Result<(), String> {
+        assert_workspace_lints_match(
+            RustOrClippy::Clippy,
+            "clippy-driver",
+            true,
+            "8895ca50",
+            &CLIPPY_LINT_EXCEPTIONS,
+        )
+    }
+
+    #[test]
+    fn enforces_all_rust_lints_in_workspace() -> Result<(), String> {
+        assert_workspace_lints_match(RustOrClippy::Rust, "rustc", false, "3c20b457", &[
+            "fuzzy_provenance_casts",
+            "lossy_provenance_casts",
+            "multiple_supertrait_upcastable",
+            "must_not_suspend",
+            "non_exhaustive_omitted_patterns",
+            "supertrait_item_shadowing_definition",
+            "supertrait_item_shadowing_usage",
+            "aarch_64_softfloat_neon",
+            "dflt_overrides_dflt_fields",
+            "test_unstable_lint",
+            "resolving_to_items_shadowing_supertrait_items",
+            "shadowing_supertrait_items",
+            "unqualified_local_imports",
+            "unreachable_cfg_select_predicates",
+            "default_overrides_default_fields",
+            "linker_info",
+            "duplicate_features",
+            "deprecated_llvm_intrinsic",
+            "tail_call_track_caller",
+            "dead_code_pub_in_binary",
+        ])
+    }
+
+    #[test]
+    fn enforces_unique_uuid_in_rs_files() -> Result<(), String> {
+        let rgx = Regex::new(
+            r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-4[0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}\b"
+        )
+        .map_err(|error| format!("e098a1ff {error}"))?;
+        let mut seen = HashSet::new();
+        let mut validation_error = None;
+        for_each_rs_file_content(|_, content| {
+            if validation_error.is_some() {
+                return;
+            }
+            for el_714b3d9c in rgx.find_iter(content) {
+                let Ok(uuid) = Uuid::parse_str(el_714b3d9c.as_str()) else {
+                    validation_error = Some("c9711efd".to_owned());
+                    return;
+                };
+                if uuid.get_version_num() != 4 {
+                    validation_error = Some("49b49b21".to_owned());
+                    return;
+                }
+                if !seen.insert(uuid) {
+                    validation_error = Some("4cf9d239".to_owned());
+                    return;
+                }
+            }
+        });
+        if let Some(error) = validation_error {
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn enforces_exact_version_in_workspace_dependencies() -> Result<(), String> {
+        let workspace = workspace_tbl_from_cargo_toml()?;
+        for (_, v_5c36cb98) in toml_val_as_tbl_ref(
+            workspace
+                .get("dependencies")
+                .ok_or_else(|| "2376f58e".to_owned())?,
+            "e117fa5a",
+        )? {
+            {
+                let v_tbl = toml_val_as_tbl_ref(v_5c36cb98, "cb693a3f")?;
+                if let Some(path_v) = v_tbl.get("path") {
+                    if path_v.as_str().is_none() {
+                        return Err("6ca03a1f".to_owned());
+                    }
+                } else {
+                    match v_tbl
+                        .get("version")
+                        .ok_or_else(|| "d5b2b269".to_owned())?
+                        .as_str()
+                    {
+                        Some(version_string) => {
+                            if !version_string.strip_prefix('=').is_some_and(|rest| {
+                                let mut iter = rest.split('.');
+                                take_next_u64_part(&mut iter)
+                                    && take_next_u64_part(&mut iter)
+                                    && take_next_u64_part(&mut iter)
+                                    && iter.next().is_none()
+                            }) {
+                                return Err("6640b9bf".to_owned());
+                            }
+                        }
+                        None => return Err("a3410a37".to_owned()),
+                    }
+                    match v_tbl.len() {
+                        1 => {}
+                        2 => {
+                            if v_tbl.contains_key("features") {
+                                validate_workspace_dep_features(v_tbl)?;
+                            }
+                        }
+                        3 => {
+                            validate_workspace_dep_features(v_tbl)?;
+                            match v_tbl
+                                .get("default-features")
+                                .ok_or_else(|| "847a138f".to_owned())?
+                            {
+                                &Value::Boolean(_) => (),
+                                &Value::String(_)
+                                | &Value::Table(_)
+                                | &Value::Integer(_)
+                                | &Value::Float(_)
+                                | &Value::Datetime(_)
+                                | &Value::Array(_) => return Err("b320164b".to_owned()),
+                            }
+                        }
+                        _ => return Err(format!("f1139378 {v_tbl:#?}")),
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn enforces_workspace_members_exist_on_disk() -> Result<(), String> {
+        let workspace = workspace_tbl_from_cargo_toml()?;
+        let members = workspace_members_as_strs(&workspace, "7f3a1c4e")?;
+        let mut ers = {
+            let mut collected = Vec::new();
+            for member_str in members {
+                let member_path = Path::new("..").join(member_str).join("Cargo.toml");
+                if !member_path.exists() {
+                    collected.push(format!(
+                        "member `{member_str}` Cargo.toml not found at {}",
+                        member_path.display()
+                    ));
+                }
+            }
+            collected
+        };
+        ers.sort();
+        assert_joined_ers_empty(&ers, "a4e3b8d1");
+        Ok(())
+    }
+
+    #[test]
+    fn enforces_workspace_members_sorted_alphabetically() -> Result<(), String> {
+        let workspace = workspace_tbl_from_cargo_toml()?;
+        let members_vec = workspace_members_as_strs(&workspace, "c1d4f7a2")?;
+        let mut sorted = members_vec.clone();
+        sorted.sort_unstable();
+        let mut ers = Vec::new();
+        for (k_4b1e6a8c, (got, expected)) in members_vec.iter().zip(sorted.iter()).enumerate() {
+            if got != expected {
+                ers.push(format!("index {k_4b1e6a8c}: got `{got}`, expected `{expected}`"));
+            }
+        }
+        assert_joined_ers_empty_with_ctx(&ers, "b7c2e5f8", "members not sorted:");
+        Ok(())
+    }
+
+    // --- Policy tests ---
+
+    #[test]
+    fn forbids_todo_in_non_test_code() {
+        assert_forbidden_pattern_not_in_non_test_code("todo!(", "found todo! in non-test code");
+    }
+
+    #[test]
+    fn forbids_unimplemented_in_non_test_code() {
+        assert_forbidden_pattern_not_in_non_test_code(
+            "unimplemented!(",
+            "found unimplemented! in non-test code",
+        );
+    }
+
+    #[test]
+    fn forbids_unreachable_in_non_test_code() {
+        assert_forbidden_pattern_not_in_non_test_code(
+            "unreachable!(",
+            "found unreachable! in non-test code",
+        );
+    }
+
+    #[test]
+    fn forbids_panic_usage_in_rust_sources() -> Result<(), String> {
+        let workspace_root = workspace_root_path();
+        let workspace_files = collect_workspace_files(&workspace_root);
+        let rust_files = rust_source_files(&workspace_files);
+
+        for rust_file in rust_files {
+            if rust_file.ends_with("tests/src/lib.rs") {
+                continue;
+            }
+            let file_content = read_file(rust_file);
+            if file_content.contains("panic!(") {
+                return Err(format!(
+                    "found panic! in Rust source: {}. preferred alternative: Result",
+                    rust_file.display()
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn forbids_assert_usage_in_rust_sources() -> Result<(), String> {
+        let workspace_root = workspace_root_path();
+        let workspace_files = collect_workspace_files(&workspace_root);
+        let rust_files = rust_source_files(&workspace_files);
+
+        for rust_file in rust_files {
+            if rust_file.ends_with("tests/src/lib.rs") {
+                continue;
+            }
+            let file_content = read_file(rust_file);
+            if file_content.contains("assert!(") {
+                return Err(format!(
+                    "found assert! in Rust source: {}. preferred alternative: Result",
+                    rust_file.display()
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn forbids_assert_eq_usage_in_rust_sources() -> Result<(), String> {
+        let workspace_root = workspace_root_path();
+        let workspace_files = collect_workspace_files(&workspace_root);
+        let rust_files = rust_source_files(&workspace_files);
+
+        for rust_file in rust_files {
+            if rust_file.ends_with("tests/src/lib.rs") {
+                continue;
+            }
+            let file_content = read_file(rust_file);
+            if file_content.contains("assert_eq!(") {
+                return Err(format!(
+                    "found assert_eq! in Rust source: {}. preferred alternative: Result",
+                    rust_file.display()
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn forbids_assert_ne_usage_in_rust_sources() -> Result<(), String> {
+        let workspace_root = workspace_root_path();
+        let workspace_files = collect_workspace_files(&workspace_root);
+        let rust_files = rust_source_files(&workspace_files);
+
+        for rust_file in rust_files {
+            if rust_file.ends_with("tests/src/lib.rs") {
+                continue;
+            }
+            let file_content = read_file(rust_file);
+            if file_content.contains("assert_ne!(") {
+                return Err(format!(
+                    "found assert_ne! in Rust source: {}. preferred alternative: Result",
+                    rust_file.display()
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn forbids_debug_assert_usage_in_rust_sources() -> Result<(), String> {
+        let workspace_root = workspace_root_path();
+        let workspace_files = collect_workspace_files(&workspace_root);
+        let rust_files = rust_source_files(&workspace_files);
+
+        for rust_file in rust_files {
+            if rust_file.ends_with("tests/src/lib.rs") {
+                continue;
+            }
+            let file_content = read_file(rust_file);
+            if file_content.contains("debug_assert!(") {
+                return Err(format!(
+                    "found debug_assert! in Rust source: {}. preferred alternative: Result",
+                    rust_file.display()
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn forbids_debug_assert_eq_usage_in_rust_sources() -> Result<(), String> {
+        let workspace_root = workspace_root_path();
+        let workspace_files = collect_workspace_files(&workspace_root);
+        let rust_files = rust_source_files(&workspace_files);
+
+        for rust_file in rust_files {
+            if rust_file.ends_with("tests/src/lib.rs") {
+                continue;
+            }
+            let file_content = read_file(rust_file);
+            if file_content.contains("debug_assert_eq!(") {
+                return Err(format!(
+                    "found debug_assert_eq! in Rust source: {}. preferred alternative: Result",
+                    rust_file.display()
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn forbids_debug_assert_ne_usage_in_rust_sources() -> Result<(), String> {
+        let workspace_root = workspace_root_path();
+        let workspace_files = collect_workspace_files(&workspace_root);
+        let rust_files = rust_source_files(&workspace_files);
+
+        for rust_file in rust_files {
+            if rust_file.ends_with("tests/src/lib.rs") {
+                continue;
+            }
+            let file_content = read_file(rust_file);
+            if file_content.contains("debug_assert_ne!(") {
+                return Err(format!(
+                    "found debug_assert_ne! in Rust source: {}. preferred alternative: Result",
+                    rust_file.display()
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn forbids_source_dropping_map_err_pattern() {
+        let workspace_root = workspace_root_path();
+        let workspace_files = collect_workspace_files(&workspace_root);
+        let rust_files = rust_source_files(&workspace_files);
+
+        for rust_file in rust_files {
+            let file_content = read_file(rust_file);
+            let source_segment = non_test_source_segment(&file_content);
+            assert!(
+                !source_segment.contains("map_err(|_|"),
+                "found source-dropping map_err pattern in non-test code: {}",
+                rust_file.display()
+            );
+        }
+    }
+
+    #[test]
+    fn forbids_global_mutable_or_lazy_singleton_patterns() {
+        assert_forbidden_pattern_not_in_non_test_code(
+            "static mut",
+            "found static mut in non-test code",
+        );
+        assert_forbidden_pattern_not_in_non_test_code(
+            "lazy_static!",
+            "found lazy_static singleton in non-test code",
+        );
+        assert_forbidden_pattern_not_in_non_test_code(
+            "thread_local!(",
+            "found thread_local singleton in non-test code",
+        );
+        assert_forbidden_pattern_not_in_non_test_code(
+            "once_cell::sync::Lazy",
+            "found once_cell::sync::Lazy singleton in non-test code",
+        );
+        assert_forbidden_pattern_not_in_non_test_code(
+            "LazyLock::new(",
+            "found LazyLock singleton in non-test code",
+        );
+    }
+
+    #[test]
+    fn enforces_deterministic_test_patterns() {
+        let workspace_root = workspace_root_path();
+        let workspace_files = collect_workspace_files(&workspace_root);
+        let rust_files = rust_source_files(&workspace_files);
+
+        for rust_file in rust_files {
+            if !rust_file
+                .components()
+                .any(|component| component.as_os_str() == "tests")
+            {
+                continue;
+            }
+            if rust_file.ends_with("tests/src/lib.rs") {
+                continue;
+            }
+
+            let file_content = read_file(rust_file);
+            assert!(
+                !file_content.contains("sleep("),
+                "found sleep in tests: {}",
+                rust_file.display()
+            );
+            assert!(
+                !file_content.contains("SystemTime::now("),
+                "found wall-clock time in tests: {}",
+                rust_file.display()
+            );
+            assert!(
+                !file_content.contains("Utc::now("),
+                "found timezone-dependent call in tests: {}",
+                rust_file.display()
+            );
+            assert!(
+                !file_content.contains("Local::now("),
+                "found local-time call in tests: {}",
+                rust_file.display()
+            );
+        }
+    }
+
+    #[test]
+    fn requires_dependency_policy_checks_in_ci_and_readme_file() {
+        let workspace_root = workspace_root_path();
+        let ci_workflow_path = workspace_root
+            .join(".github")
+            .join("workflows")
+            .join("ci.yml");
+        let ci_workflow_content = read_file(&ci_workflow_path);
+
+        assert!(
+            ci_workflow_content.contains("cargo deny check"),
+            "missing dependency policy check in {}",
+            ci_workflow_path.display()
+        );
+        assert!(
+            ci_workflow_content.contains("cargo udeps")
+                || ci_workflow_content.contains("cargo +nightly udeps"),
+            "missing unused dependency check in {}",
+            ci_workflow_path.display()
+        );
+
+        let readme_path = workspace_root.join("README.md");
+        let readme_content = read_file(&readme_path);
+        assert!(
+            !readme_content.trim().is_empty(),
+            "README.md exists but is empty: {}",
+            readme_path.display()
+        );
+    }
+
+    #[test]
+    fn forbids_unwrap_usage_in_rust_sources() -> Result<(), String> {
+        forbids_pattern_usage_in_rust_sources("unwrap(", "unwrap")
+    }
+
+    #[test]
+    fn forbids_error_masking_shortcuts_in_rust_sources() -> Result<(), String> {
+        forbids_pattern_usage_in_rust_sources("unwrap_or_default(", "unwrap_or_default")?;
+        forbids_pattern_usage_in_rust_sources("unwrap_or(", "unwrap_or")?;
+        Ok(())
+    }
+
+    #[test]
+    fn forbids_expect_usage_in_rust_sources() -> Result<(), String> {
+        forbids_pattern_usage_in_rust_sources("expect(", "expect")
+    }
+
+    #[test]
+    fn forbids_abort_usage_in_rust_sources() -> Result<(), String> {
+        forbids_pattern_usage_in_rust_sources("abort(", "abort")
+    }
+
+    #[test]
+    fn forbids_transmute_usage_in_rust_sources() -> Result<(), String> {
+        forbids_pattern_usage_in_rust_sources("transmute(", "transmute")
+    }
+
+    #[test]
+    fn forbids_direct_command_new_usage() {
+        let workspace_root = workspace_root_path();
+        let workspace_files = collect_workspace_files(&workspace_root);
+        let rust_files = rust_source_files(&workspace_files);
+
+        for rust_file in rust_files {
+            if rust_file.ends_with("tests/src/lib.rs") {
+                continue;
+            }
+            let file_content = read_file(rust_file);
+            assert!(
+                !file_content.contains("Command::new("),
+                "direct Command::new usage is forbidden: {}",
+                rust_file.display()
+            );
+        }
+    }
+
+    #[test]
+    fn forbids_allow_lint_attributes_in_rust_sources() {
+        let workspace_root = workspace_root_path();
+        let workspace_files = collect_workspace_files(&workspace_root);
+        let rust_files = rust_source_files(&workspace_files);
+
+        for rust_file in rust_files {
+            if rust_file.ends_with("tests/src/lib.rs") {
+                continue;
+            }
+            let file_content = read_file(rust_file);
+            assert!(
+                !file_content.contains("#[allow("),
+                "found #[allow(...)] attribute in {}",
+                rust_file.display()
+            );
+            assert!(
+                !file_content.contains("#![allow("),
+                "found #![allow(...)] attribute in {}",
+                rust_file.display()
+            );
+        }
+    }
+
+    #[test]
+    fn enforces_workspace_dependency_declarations_for_member_crates() {
+        let workspace_root = workspace_root_path();
+        let workspace_files = collect_workspace_files(&workspace_root);
+
+        let member_manifest_paths = workspace_files
+            .iter()
+            .filter(|path| path.ends_with("Cargo.toml"))
+            .filter(|path| {
+                !path.ends_with("Cargo.toml") || *path != &workspace_root.join("Cargo.toml")
+            })
+            .filter(|path| path.starts_with(workspace_root.join("server")))
+            .collect::<Vec<_>>();
+
+        for manifest_path in member_manifest_paths {
+            let manifest_content = read_file(manifest_path);
+            let mut is_in_dependency_section = false;
+            for line in manifest_content.lines() {
+                let trimmed_line = line.trim();
+                if trimmed_line.starts_with('[') {
+                    is_in_dependency_section = trimmed_line == "[dependencies]"
+                        || trimmed_line == "[dev-dependencies]"
+                        || trimmed_line == "[build-dependencies]";
+                    continue;
+                }
+                if !is_in_dependency_section
+                    || trimmed_line.is_empty()
+                    || trimmed_line.starts_with('#')
+                {
+                    continue;
+                }
+                assert!(
+                    trimmed_line.contains(".workspace = true")
+                        || trimmed_line.contains("workspace = true"),
+                    "dependency entry is not workspace-based in {}: {}",
+                    manifest_path.display(),
+                    trimmed_line
+                );
+                assert!(
+                    !trimmed_line.contains("version = "),
+                    "member manifest must not pin crate versions directly in {}: {}",
+                    manifest_path.display(),
+                    trimmed_line
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn requires_crates_io_dependencies_to_live_in_workspace_dependencies() {
+        let workspace_root = workspace_root_path();
+        let root_manifest_path = workspace_root.join("Cargo.toml");
+        let root_manifest_content = read_file(&root_manifest_path);
+        let mut is_in_workspace_dependencies_section = false;
+
+        for line in root_manifest_content.lines() {
+            let trimmed_line = line.trim();
+            if trimmed_line.starts_with('[') {
+                is_in_workspace_dependencies_section = trimmed_line == "[workspace.dependencies]";
+                continue;
+            }
+            if !is_in_workspace_dependencies_section
+                || trimmed_line.is_empty()
+                || trimmed_line.starts_with('#')
+            {
+                continue;
+            }
+            if trimmed_line.contains("version = ") && !trimmed_line.contains("path = ") {
+                if trimmed_line.starts_with("axum = ")
+                    || trimmed_line.starts_with("tokio = ")
+                    || trimmed_line.starts_with("tracing-subscriber = ")
+                {
+                    continue;
+                }
+                assert!(
+                    trimmed_line.contains("default-features = false"),
+                    "workspace crates.io dependency must disable default features in {}: {}",
+                    root_manifest_path.display(),
+                    trimmed_line
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn forbids_makefile_justfile_and_shell_scripts() {
+        let workspace_root = workspace_root_path();
+        let workspace_files = collect_workspace_files(&workspace_root);
+        let shell_file_extensions = ["sh", "bash", "zsh", "fish"];
+
+        assert!(
+            !workspace_files
+                .iter()
+                .any(|path| path.file_name().is_some_and(|name| name == "Makefile")),
+            "Makefile is forbidden by policy"
+        );
+        assert!(
+            !workspace_files
+                .iter()
+                .any(|path| path.file_name().is_some_and(|name| name == "Justfile")),
+            "Justfile is forbidden by policy"
+        );
+        assert!(
+            !workspace_files.iter().any(|path| {
+                path.extension()
+                    .and_then(OsStr::to_str)
+                    .is_some_and(|extension| shell_file_extensions.contains(&extension))
+            }),
+            "shell script files (*.sh, *.bash, *.zsh, *.fish) are forbidden by policy"
+        );
+        assert!(
+            !workspace_files.iter().any(|path| {
+                read_file(path).lines().next().is_some_and(|first_line| {
+                    first_line.starts_with("#!/") && first_line.contains("sh")
+                })
+            }),
+            "files with shell shebang are forbidden by policy"
+        );
+    }
+
+    #[test]
+    fn forbids_direct_index_zero_or_one_access_patterns() {
+        let workspace_root = workspace_root_path();
+        let workspace_files = collect_workspace_files(&workspace_root);
+        let rust_files = rust_source_files(&workspace_files);
+
+        for rust_file in rust_files {
+            if rust_file.ends_with("tests/src/lib.rs") {
+                continue;
+            }
+            let file_content = read_file(rust_file);
+            for line in file_content.lines() {
+                let compact_line = line.replace(' ', "");
+                assert!(
+                    !compact_line.contains("[0]"),
+                    "found forbidden [0] indexing pattern in {}: {}",
+                    rust_file.display(),
+                    line.trim()
+                );
+                assert!(
+                    !compact_line.contains("[1]"),
+                    "found forbidden [1] indexing pattern in {}: {}",
+                    rust_file.display(),
+                    line.trim()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn forbids_regular_loops_in_non_test_code() {
+        let workspace_root = workspace_root_path();
+        let workspace_files = collect_workspace_files(&workspace_root);
+        let rust_files = rust_source_files(&workspace_files);
+
+        for rust_file in rust_files {
+            if rust_file.ends_with("tests/src/lib.rs") {
+                continue;
+            }
+            let file_content = read_file(rust_file);
+            let source_segment = non_test_source_segment(&file_content);
+
+            assert!(
+                !source_segment.contains("\nfor "),
+                "found regular for-loop in non-test code: {}",
+                rust_file.display()
+            );
+            assert!(
+                !source_segment.contains("\nwhile "),
+                "found regular while-loop in non-test code: {}",
+                rust_file.display()
+            );
+        }
+    }
+
+    #[test]
+    fn forbids_numeric_as_casts_in_non_test_code() {
+        let workspace_root = workspace_root_path();
+        let workspace_files = collect_workspace_files(&workspace_root);
+        let rust_files = rust_source_files(&workspace_files);
+        let forbidden_as_patterns = [
+            " as i8",
+            " as i16",
+            " as i32",
+            " as i64",
+            " as i128",
+            " as isize",
+            " as u8",
+            " as u16",
+            " as u32",
+            " as u64",
+            " as u128",
+            " as usize",
+            " as f32",
+            " as f64",
+        ];
+
+        for rust_file in rust_files {
+            if rust_file.ends_with("tests/src/lib.rs") {
+                continue;
+            }
+            let file_content = read_file(rust_file);
+            let source_segment = non_test_source_segment(&file_content);
+            for forbidden_as_pattern in forbidden_as_patterns {
+                assert!(
+                    !source_segment.contains(forbidden_as_pattern),
+                    "found numeric `as` cast in non-test code: {} pattern: {}",
+                    rust_file.display(),
+                    forbidden_as_pattern
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn forbids_axum_from_fn_layer_usage() {
+        let workspace_root = workspace_root_path();
+        let workspace_files = collect_workspace_files(&workspace_root);
+        let rust_files = rust_source_files(&workspace_files);
+
+        for rust_file in rust_files {
+            let file_content = read_file(rust_file);
+            let source_segment = non_test_source_segment(&file_content);
+            assert!(
+                !source_segment.contains(".layer(from_fn("),
+                "found forbidden axum from_fn layer in {}",
+                rust_file.display()
+            );
+        }
+    }
+
+    #[test]
+    fn forbids_json_macro_usage_in_repository_rust_sources() {
+        assert_forbidden_pattern_not_in_rust_sources_except_test_lib(
+            "json!(",
+            "found forbidden json! macro usage in",
+        );
+    }
+
+    #[test]
+    fn forbids_include_macro_usage_in_repository_rust_sources() {
+        assert_forbidden_pattern_not_in_rust_sources_except_test_lib(
+            "include!(",
+            "found forbidden include! macro usage in",
+        );
+    }
+
+    #[test]
+    fn forbids_include_str_macro_usage_in_non_test_code() {
+        assert_forbidden_pattern_not_in_non_test_code(
+            "include_str!(",
+            "found forbidden include_str! macro usage in non-test code",
+        );
+    }
+
+    #[test]
+    fn forbids_include_bytes_macro_usage_in_non_test_code() {
+        assert_forbidden_pattern_not_in_non_test_code(
+            "include_bytes!(",
+            "found forbidden include_bytes! macro usage in non-test code",
+        );
+    }
+
+    #[test]
+    fn forbids_serde_json_value_usage_in_repository_rust_sources() {
+        let workspace_root = workspace_root_path();
+        let workspace_files = collect_workspace_files(&workspace_root);
+        let rust_files = rust_source_files(&workspace_files);
+
+        for rust_file in rust_files {
+            if rust_file.ends_with("tests/src/lib.rs") {
+                continue;
+            }
+            let file_content = read_file(rust_file);
+            assert!(
+                !file_content.contains("serde_json::Value"),
+                "found forbidden serde_json::Value usage in {}",
+                rust_file.display()
+            );
+        }
+    }
+
+    #[test]
+    fn enforces_hardened_release_profile_configuration() {
+        let workspace_root = workspace_root_path();
+        let root_manifest_path = workspace_root.join("Cargo.toml");
+        let root_manifest_content = read_file(&root_manifest_path);
+
+        assert!(
+            root_manifest_content.contains("[profile.release]"),
+            "missing [profile.release] section in {}",
+            root_manifest_path.display()
+        );
+        assert!(
+            root_manifest_content.contains("lto = \"fat\""),
+            "release profile must enable fat LTO in {}",
+            root_manifest_path.display()
+        );
+        assert!(
+            root_manifest_content.contains("codegen-units = 1"),
+            "release profile must use codegen-units = 1 in {}",
+            root_manifest_path.display()
+        );
+        assert!(
+            root_manifest_content.contains("panic = \"abort\""),
+            "release profile must use panic = \"abort\" in {}",
+            root_manifest_path.display()
+        );
+        assert!(
+            root_manifest_content.contains("strip = \"symbols\""),
+            "release profile must strip symbols in {}",
+            root_manifest_path.display()
+        );
+    }
+
+    #[test]
+    fn enforces_workspace_verify_alias_order() {
+        let workspace_root = workspace_root_path();
+        let cargo_config_path = workspace_root.join(".cargo").join("config.toml");
+        let cargo_config_content = read_file(&cargo_config_path);
+        let expected_verify_alias = "workspace-verify = \"!cargo fmt && cargo clippy \
+                                     --all-targets --all-features -- -D warnings && cargo test\"";
+
+        assert!(
+            cargo_config_content.contains(expected_verify_alias),
+            "workspace-verify alias must execute fmt -> clippy -> test in {}",
+            cargo_config_path.display()
+        );
+    }
+
+    #[test]
+    fn enforces_nightly_toolchain_channel() {
+        let workspace_root = workspace_root_path();
+        let rust_toolchain_path = workspace_root.join("rust-toolchain.toml");
+        let rust_toolchain_content = read_file(&rust_toolchain_path);
+
+        assert!(
+            rust_toolchain_content.contains("channel = \"nightly\""),
+            "workspace template requires nightly toolchain in {}",
+            rust_toolchain_path.display()
+        );
+    }
+
+    #[test]
+    fn forbids_debug_print_macros_in_non_test_code_except_entrypoint_output() {
+        let workspace_root = workspace_root_path();
+        let workspace_files = collect_workspace_files(&workspace_root);
+        let rust_files = rust_source_files(&workspace_files);
+        let server_main_path = workspace_root.join("server").join("src").join("main.rs");
+
+        for rust_file in rust_files {
+            let file_content = read_file(rust_file);
+            let source_segment = non_test_source_segment(&file_content);
+            let path_is_server_main = rust_file == &server_main_path;
+            if !path_is_server_main {
+                assert!(
+                    !source_segment.contains("println!("),
+                    "found println! in non-test non-entrypoint code: {}",
+                    rust_file.display()
+                );
+                assert!(
+                    !source_segment.contains("eprintln!("),
+                    "found eprintln! in non-test non-entrypoint code: {}",
+                    rust_file.display()
+                );
+            }
+            assert!(
+                !source_segment.contains("dbg!("),
+                "found dbg! in non-test code: {}",
+                rust_file.display()
+            );
+        }
+    }
+
+    #[test]
+    fn enforces_workspace_alias_set_for_daily_workflows() {
+        let workspace_root = workspace_root_path();
+        let cargo_config_path = workspace_root.join(".cargo").join("config.toml");
+        let cargo_config_content = read_file(&cargo_config_path);
+
+        let required_aliases = [
+            "workspace-format = ",
+            "workspace-lint = ",
+            "workspace-test = ",
+            "workspace-hack = ",
+            "workspace-deny = ",
+            "workspace-udeps = ",
+            "workspace-verify = ",
+        ];
+
+        for required_alias in required_aliases {
+            assert!(
+                cargo_config_content.contains(required_alias),
+                "missing required cargo alias `{}` in {}",
+                required_alias,
+                cargo_config_path.display()
+            );
+        }
+    }
+
+    #[test]
+    fn enforces_workspace_resolver_and_member_list_contract() {
+        let workspace_root = workspace_root_path();
+        let root_manifest_path = workspace_root.join("Cargo.toml");
+        let root_manifest_content = read_file(&root_manifest_path);
+
+        assert!(
+            root_manifest_content.contains("resolver = \"2\""),
+            "workspace root must define resolver = \"2\" in {}",
+            root_manifest_path.display()
+        );
+        assert!(
+            root_manifest_content.contains("\"server\""),
+            "workspace members must include server crate in {}",
+            root_manifest_path.display()
+        );
+    }
+
+    #[test]
+    fn forbids_server_from_direct_thiserror_dependency() {
+        let workspace_root = workspace_root_path();
+        let server_manifest_path = workspace_root.join("server").join("Cargo.toml");
+        let server_manifest_content = read_file(&server_manifest_path);
+
+        assert!(
+            !server_manifest_content.contains("thiserror"),
+            "server crate must not depend on thiserror directly in {}",
+            server_manifest_path.display()
+        );
+    }
+
+    #[test]
+    fn enforces_documented_local_verification_order() {
+        let workspace_root = workspace_root_path();
+        let readme_path = workspace_root.join("README.md");
+        let readme_content = read_file(&readme_path);
+        let contributing_path = workspace_root.join("CONTRIBUTING.md");
+        let contributing_content = read_file(&contributing_path);
+        let required_verification_sequence =
+            "cargo fmt\ncargo clippy --all-targets --all-features -- -D warnings\ncargo test";
+
+        assert!(
+            readme_content.contains(required_verification_sequence),
+            "README must document fmt -> clippy -> test order in {}",
+            readme_path.display()
+        );
+        assert!(
+            contributing_content.contains(required_verification_sequence),
+            "CONTRIBUTING must document fmt -> clippy -> test order in {}",
+            contributing_path.display()
+        );
+    }
+
+    #[test]
+    fn enforces_workflow_level_minimal_permissions() {
+        let workspace_root = workspace_root_path();
+        let workflows = workflow_file_paths(&workspace_root);
+
+        for workflow_file_path in workflows {
+            let workflow_content = read_file(&workflow_file_path);
+            assert!(
+                workflow_content.contains("permissions:\n  contents: read"),
+                "workflow must define top-level minimal permissions in {}",
+                workflow_file_path.display()
+            );
+        }
+    }
+
+    #[test]
+    fn permits_parallel_workflow_runs() {
+        let workspace_root = workspace_root_path();
+        let workflows = workflow_file_paths(&workspace_root);
+
+        for workflow_file_path in workflows {
+            let workflow_content = read_file(&workflow_file_path);
+            assert!(
+                !workflow_content.contains("concurrency:"),
+                "workflow must not define concurrency when parallel CI runs are allowed in {}",
+                workflow_file_path.display()
+            );
+        }
+    }
+
+    #[test]
+    fn enforces_timeout_minutes_for_each_workflow_job() {
+        let workspace_root = workspace_root_path();
+        let workflows = workflow_file_paths(&workspace_root);
+
+        for workflow_file_path in workflows {
+            let workflow_content = read_file(&workflow_file_path);
+            let runs_on_count = workflow_content.matches("runs-on:").count();
+            let timeout_minutes_count = workflow_content.matches("timeout-minutes:").count();
+            assert!(
+                runs_on_count == timeout_minutes_count,
+                "every workflow job must define timeout-minutes in {}: runs-on={}, \
+                 timeout-minutes={}",
+                workflow_file_path.display(),
+                runs_on_count,
+                timeout_minutes_count
+            );
+        }
+    }
+
+    #[test]
+    fn enforces_marketplace_actions_to_be_pinned_by_full_commit_sha() {
+        let workspace_root = workspace_root_path();
+        let workflows = workflow_file_paths(&workspace_root);
+
+        for workflow_file_path in workflows {
+            let workflow_content = read_file(&workflow_file_path);
+            for workflow_line in workflow_content.lines() {
+                let Some((_, action_reference_value)) = workflow_line.split_once("uses:") else {
+                    continue;
+                };
+                let action_reference = action_reference_value.trim();
+                if action_reference.starts_with("./") || action_reference.starts_with("docker://") {
+                    continue;
+                }
+                let Some((action_name, action_version_reference)) =
+                    action_reference.split_once('@')
+                else {
+                    continue;
+                };
+                if !action_name.contains('/') {
+                    continue;
+                }
+                assert!(
+                    action_version_reference.len() == 40
+                        && action_version_reference
+                            .chars()
+                            .all(|character| character.is_ascii_hexdigit()),
+                    "GitHub Action must be pinned by full 40-char SHA in {}: {}",
+                    workflow_file_path.display(),
+                    workflow_line.trim()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn forbids_public_struct_fields_in_non_test_code() {
+        let workspace_root = workspace_root_path();
+        let workspace_files = collect_workspace_files(&workspace_root);
+        let rust_files = rust_source_files(&workspace_files);
+
+        for rust_file in rust_files {
+            if rust_file.ends_with("tests/src/lib.rs") {
+                continue;
+            }
+
+            let file_content = read_file(rust_file);
+            let source_segment = non_test_source_segment(&file_content);
+            let mut is_inside_public_struct = false;
+            let mut public_struct_brace_depth = 0;
+
+            for source_line in source_segment.lines() {
+                let trimmed_line = source_line.trim_start();
+                if !is_inside_public_struct
+                    && trimmed_line.starts_with("pub struct ")
+                    && trimmed_line.contains('{')
+                {
+                    is_inside_public_struct = true;
+                    public_struct_brace_depth = source_line.matches('{').count();
+                    public_struct_brace_depth =
+                        public_struct_brace_depth.saturating_sub(source_line.matches('}').count());
+                    continue;
+                }
+
+                if is_inside_public_struct {
+                    assert!(
+                        !trimmed_line.starts_with("pub "),
+                        "found public struct field in non-test code: {}: {}",
+                        rust_file.display(),
+                        source_line.trim()
+                    );
+
+                    public_struct_brace_depth += source_line.matches('{').count();
+                    public_struct_brace_depth =
+                        public_struct_brace_depth.saturating_sub(source_line.matches('}').count());
+                    if public_struct_brace_depth == 0 {
+                        is_inside_public_struct = false;
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn forbids_placeholder_repository_metadata_in_workspace_crates() {
+        let workspace_root = workspace_root_path();
+        let manifest_paths = [workspace_root.join("server").join("Cargo.toml")];
+
+        for manifest_path in manifest_paths {
+            let manifest_content = read_file(&manifest_path);
+            assert!(
+                !manifest_content.contains("repository = \"https://github.com/user/repo\""),
+                "placeholder repository metadata must be replaced in {}",
+                manifest_path.display()
+            );
+        }
+    }
+}
