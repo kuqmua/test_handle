@@ -14,7 +14,7 @@ optml = { version = "=0.1.0", path = "optml", default-features = false }
 proc-macro2 = { version = "=1.0.104", default-features = false, features = [
   "span-locations",
 ] }
-quote = { version = "=1.0.42", default-features = false, features = [
+quote = { version = "=1.0.46", default-features = false, features = [
   "proc-macro",
 ] }
 regex = { version = "=1.12.2", default-features = false, features = [
